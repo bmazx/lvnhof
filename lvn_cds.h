@@ -17,7 +17,7 @@
 #endif
 
 // config
-#define LVN_RESIZE_MULTIPLIER (2)
+#define LVN_CDS_RESIZE_MULTIPLIER (2)
 
 // INFO: you can whitelist all data structure and include only the ones you need by defining them
 #ifndef LVN_CDS_WHITELIST_INCLUDES
@@ -214,12 +214,12 @@ bool lvn_arrayListAppend(LvnArrayList* al, void* elem)
         size_t newSize = 1;
         if (al->capacity)
         {
-            if (al->capacity > SIZE_MAX / LVN_RESIZE_MULTIPLIER)
+            if (al->capacity > SIZE_MAX / LVN_CDS_RESIZE_MULTIPLIER)
             {
                 LVN_CDS_ASSERT(false, "size alloc overflow");
                 return false;
             }
-            newSize = al->capacity * LVN_RESIZE_MULTIPLIER;
+            newSize = al->capacity * LVN_CDS_RESIZE_MULTIPLIER;
         }
 
         if (!lvn_arrayListReserve(al, newSize))
@@ -386,9 +386,9 @@ int lvn_hashMapInsert(LvnHashMap* hm, const void* key, const void* elem)
 
     if ((hm->size + 1) / (double)hm->capacity > LVN_HASHMAP_LOAD_FACTOR)
     {
-        if (hm->capacity > UINT64_MAX / LVN_RESIZE_MULTIPLIER)
+        if (hm->capacity > UINT64_MAX / LVN_CDS_RESIZE_MULTIPLIER)
             return LVN_HASHMAP_RESULT_FAILURE;
-        if (!lvn_hashMapResize(hm, hm->capacity * LVN_RESIZE_MULTIPLIER))
+        if (!lvn_hashMapResize(hm, hm->capacity * LVN_CDS_RESIZE_MULTIPLIER))
             return LVN_HASHMAP_RESULT_FAILURE;
     }
     else if ((hm->size + hm->tombstoneCount + 1) / (double)hm->capacity > LVN_HASHMAP_TOMBSTONE_LOAD_FACTOR)
