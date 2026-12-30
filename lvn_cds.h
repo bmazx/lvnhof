@@ -17,16 +17,13 @@
 #endif
 
 // config
-#define LVN_CDS_RESIZE_MULTIPLIER (2)
+#define LVN_RESIZE_MULTIPLIER (2)
 
 // INFO: you can whitelist all data structure and include only the ones you need by defining them
 #ifndef LVN_CDS_WHITELIST_INCLUDES
 #define LVN_CDS_INCLUDE_ARRAYLIST
 #define LVN_CDS_INCLUDE_HASHMAP
 #endif // !LVN_CDS_WHITELIST_INCLUDES
-
-#define FNV_OFFSET_BASIS (0xcbf29ce484222325ULL)
-#define FNV_PRIME        (0x100000001b3ULL)
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -35,7 +32,6 @@
 
 // LvnArrayList --------------------------------------------------------------------------------------------------------
 // - dynamic array implementation
-// - array growth relies on resize multiplier for O(1) amortized appends
 // ---------------------------------------------------------------------------------------------------------------------
 
 #ifdef LVN_CDS_INCLUDE_ARRAYLIST
@@ -55,8 +51,8 @@ extern "C" {
 
 bool     lvn_arrayListCreate(LvnArrayList* al, size_t size, size_t stride);    // creates a new array list, returns true if successful, false otherwise
 void     lvn_arrayListDestroy(LvnArrayList* al);                               // destroys the array list
-bool     lvn_arrayListReserve(LvnArrayList* al, size_t size);                  // reserves and resizes the memory allocation of the array to the new size of the number of elements in the array; capacity always grows and never shrinks; returns true if capacity changes, false otherwise
-bool     lvn_arrayListAppend(LvnArrayList* al, void* elem);                    // appends an element to the end of the array, returns true if element was appended, false otherwise due to error
+bool     lvn_arrayListReserve(LvnArrayList* al, size_t size);                  // reserves and resizes the memory allocation of the array to the new size of the number of elements in the array, returns true if capacity changes, false otherwise
+void     lvn_arrayListAppend(LvnArrayList* al, void* elem);                    // appends an element to the end of the array
 void*    lvn_arrayListAt(LvnArrayList* al, size_t index);                      // get the element at index, returns a pointer at the index in the memory of the element
 
 #ifdef __cplusplus
@@ -89,6 +85,8 @@ void*    lvn_arrayListAt(LvnArrayList* al, size_t index);                      /
 
 typedef uint64_t (*LvnHashFn)(const void* key);
 typedef bool (*LvnHashCmpFn)(const void* k1, const void* k2);
+typedef void (*LvnHashFreeFn)(const void* elem);
+typedef void (*LvnHashKeyFreeFn)(const void* key);
 
 typedef enum LvnHashMapState
 {
@@ -118,14 +116,18 @@ typedef struct LvnHashMap
     uint64_t            tombstoneCount;    /* number of removed elements from the hashmap */
     LvnHashFn           hashFn;
     LvnHashCmpFn        cmpFn;
+    LvnHashFreeFn       freeFn;
+    LvnHashKeyFreeFn    keyFreeFn;
 } LvnHashMap;
 
 typedef struct LvnHashMapCreateInfo
 {
-    uint64_t           stride;       /* stride of the elements */
-    uint64_t           keyStride;    /* stride of the keys used to hash */
-    LvnHashFn          hashFn;       /* hash function to hash the keys */
-    LvnHashCmpFn       cmpFn;        /* compare function used to compare if two keys are equal or not */
+    uint64_t            stride;       /* stride of the elements */
+    uint64_t            keyStride;    /* stride of the keys used to hash */
+    LvnHashFn           hashFn;       /* hash function to hash the keys */
+    LvnHashCmpFn        cmpFn;        /* compare function used to compare if two keys are equal or not */
+    LvnHashFreeFn       freeFn;       /* optional: function used to clean up data for elements that are removed */
+    LvnHashKeyFreeFn    keyFreeFn;    /* optional: function used to clean up data for keys that are removed */
 } LvnHashMapCreateInfo;
 
 
@@ -163,6 +165,9 @@ bool lvn_arrayListCreate(LvnArrayList* al, size_t size, size_t stride)
     LVN_CDS_ASSERT(al, "al cannot be null");
     LVN_CDS_ASSERT(stride != 0, "stride cannot be zero");
 
+    if (!al || !stride)
+        return false;
+
     uint8_t* pData = (uint8_t*) LVN_CDS_MALLOC(size * stride);
     if (!pData && size) { return false; }
 
@@ -186,14 +191,10 @@ void lvn_arrayListDestroy(LvnArrayList* al)
 
 bool lvn_arrayListReserve(LvnArrayList* al, size_t size)
 {
+    LVN_CDS_ASSERT(al, "al cannot be null");
+
     if (size <= al->capacity)
         return false;
-
-    if (size > SIZE_MAX / al->stride)
-    {
-        LVN_CDS_ASSERT(false, "size alloc overflow");
-        return false;
-    }
 
     uint8_t* temp = (uint8_t*) LVN_CDS_MALLOC(size * al->stride);
     if (!temp) { return false; }
@@ -208,33 +209,17 @@ bool lvn_arrayListReserve(LvnArrayList* al, size_t size)
     return true;
 }
 
-bool lvn_arrayListAppend(LvnArrayList* al, void* elem)
+void lvn_arrayListAppend(LvnArrayList* al, void* elem)
 {
     LVN_CDS_ASSERT(al && elem, "al and elem cannot be null");
 
     if (al->size >= al->capacity)
-    {
-        size_t newSize = 1;
-        if (al->capacity)
-        {
-            if (al->capacity > SIZE_MAX / LVN_CDS_RESIZE_MULTIPLIER)
-            {
-                LVN_CDS_ASSERT(false, "size alloc overflow");
-                return false;
-            }
-            newSize = al->capacity * LVN_CDS_RESIZE_MULTIPLIER;
-        }
-
-        if (!lvn_arrayListReserve(al, newSize))
-            return false;
-    }
+        lvn_arrayListReserve(al, al->capacity ? al->capacity * LVN_RESIZE_MULTIPLIER : 1);
 
     LVN_CDS_ASSERT(al->size < al->capacity, "size is not less than capacity in array list");
 
     memcpy(&al->pData[al->size * al->stride], elem, al->stride);
     al->size++;
-
-    return true;
 }
 
 void* lvn_arrayListAt(LvnArrayList* al, size_t index)
@@ -267,6 +252,11 @@ bool lvn_hashMapCreate(LvnHashMap* hm, const LvnHashMapCreateInfo* createInfo)
     LVN_CDS_ASSERT(createInfo->keyStride != 0, "createInfo->keyStride cannot be zero");
     LVN_CDS_ASSERT(createInfo->hashFn && createInfo->cmpFn, "createInfo->hashFn and createInfo->cmpFn cannot be null");
 
+    if (!hm || !createInfo ||
+        !createInfo->stride || !createInfo->keyStride ||
+        !createInfo->hashFn || !createInfo->cmpFn)
+        return false;
+
     LvnHashMapSlot* pSlots = NULL;
     uint8_t* pData = NULL;
     uint8_t* pKeys = NULL;
@@ -292,6 +282,8 @@ bool lvn_hashMapCreate(LvnHashMap* hm, const LvnHashMapCreateInfo* createInfo)
     hm->tombstoneCount = 0;
     hm->hashFn = createInfo->hashFn;
     hm->cmpFn = createInfo->cmpFn;
+    hm->freeFn = createInfo->freeFn;
+    hm->keyFreeFn = createInfo->keyFreeFn;
 
     LVN_CDS_ASSERT(hm->capacity > 0, "hash map capacity must be greater than zero");
 
@@ -326,13 +318,6 @@ bool lvn_hashMapResize(LvnHashMap* hm, uint64_t size)
 {
     LVN_CDS_ASSERT(hm, "hm cannot be null");
     if (size < hm->capacity) { return false; }
-
-    if (size > SIZE_MAX / sizeof(LvnHashMapSlot) ||
-        size > SIZE_MAX / hm->keyStride ||
-        size > SIZE_MAX / hm->stride)
-    {
-        return false;
-    }
 
     const uint64_t oldCapacity = hm->capacity;
     LvnHashMapSlot* oldSlots = hm->pSlots;
@@ -389,9 +374,7 @@ int lvn_hashMapInsert(LvnHashMap* hm, const void* key, const void* elem)
 
     if ((hm->size + 1) / (double)hm->capacity > LVN_HASHMAP_LOAD_FACTOR)
     {
-        if (hm->capacity > UINT64_MAX / LVN_CDS_RESIZE_MULTIPLIER)
-            return LVN_HASHMAP_RESULT_FAILURE;
-        if (!lvn_hashMapResize(hm, hm->capacity * LVN_CDS_RESIZE_MULTIPLIER))
+        if (!lvn_hashMapResize(hm, hm->capacity * LVN_RESIZE_MULTIPLIER))
             return LVN_HASHMAP_RESULT_FAILURE;
     }
     else if ((hm->size + hm->tombstoneCount + 1) / (double)hm->capacity > LVN_HASHMAP_TOMBSTONE_LOAD_FACTOR)
@@ -497,6 +480,10 @@ bool lvn_hashMapRemove(LvnHashMap* hm, const void* key)
             hm->pSlots[index].state = Lvn_HashMapState_Tombstone;
             hm->size--;
             hm->tombstoneCount++;
+            if (hm->freeFn)
+                hm->freeFn(&hm->pData[index * hm->stride]);
+            if (hm->keyFreeFn)
+                hm->freeFn(&hm->pKeys[index * hm->keyStride]);
             return true;
         }
     }
