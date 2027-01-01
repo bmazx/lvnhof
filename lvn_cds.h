@@ -29,6 +29,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+typedef uint32_t LvnCdsFlags;
+
 
 // LvnArrayList --------------------------------------------------------------------------------------------------------
 // - dynamic array implementation
@@ -53,6 +55,7 @@ bool     lvn_arrayListCreate(LvnArrayList* al, size_t size, size_t stride);    /
 void     lvn_arrayListDestroy(LvnArrayList* al);                               // destroys the array list
 bool     lvn_arrayListReserve(LvnArrayList* al, size_t size);                  // reserves and resizes the memory allocation of the array to the new size of the number of elements in the array, returns true if capacity changes, false otherwise
 void     lvn_arrayListAppend(LvnArrayList* al, void* elem);                    // appends an element to the end of the array
+void     lvn_arrayListClear(LvnArrayList* al);                                 // clear the array list; reset size to zero
 void*    lvn_arrayListAt(LvnArrayList* al, size_t index);                      // get the element at index, returns a pointer at the index in the memory of the element
 
 #ifdef __cplusplus
@@ -75,6 +78,7 @@ void*    lvn_arrayListAt(LvnArrayList* al, size_t index);                      /
 #define LVN_HASHMAP_RESULT_FAILURE (0)
 #define LVN_HASHMAP_RESULT_SUCCESS (1)
 #define LVN_HASHMAP_RESULT_UPDATED (2)
+#define LVN_HASHMAP_RESULT_DESTROYED (3)
 
 /* NOTE: LvnHashFn must return a hash with the given key,
  *       - a hash must always be the same for the same key
@@ -85,7 +89,7 @@ void*    lvn_arrayListAt(LvnArrayList* al, size_t index);                      /
 
 typedef uint64_t (*LvnHashFn)(const void* key);
 typedef bool (*LvnHashCmpFn)(const void* k1, const void* k2);
-typedef void (*LvnHashFreeFn)(const void* elem);
+typedef void (*LvnHashFreeFn)(const void* elem, int retVal);
 typedef void (*LvnHashKeyFreeFn)(const void* key);
 
 typedef enum LvnHashMapState
@@ -95,9 +99,16 @@ typedef enum LvnHashMapState
     Lvn_HashMapState_Tombstone,
 } LvnHashMapState;
 
+typedef enum LvnHashMapFlagBits
+{
+    Lvn_HashMapFlag_EnableLRU = 0x00000001,    /* enables LRU policy; if maxSize is set, the least recently used entry will be replaced */
+} LvnHashMapFlagBits;
+typedef LvnCdsFlags LvnHashMapFlags;
+
 typedef struct LvnHashMapSlot
 {
-    LvnHashMapState state;
+    LvnHashMapState    state;
+    uint64_t           lastAccess;
 } LvnHashMapSlot;
 
 /* NOTE: pSlots, pKeys, and pData are allocated separately but all have the same capacity
@@ -114,6 +125,9 @@ typedef struct LvnHashMap
     uint64_t            stride;            /* stride of element in map */
     uint64_t            keyStride;         /* stride of the key used to hash */
     uint64_t            tombstoneCount;    /* number of removed elements from the hashmap */
+    uint64_t            maxSize;           /* max number of alive elements that can be in the hashmap */
+    uint64_t            accessCounter;     /* access counter; increments on every entry access */
+    LvnHashMapFlags     flags;             /* config flags */
     LvnHashFn           hashFn;
     LvnHashCmpFn        cmpFn;
     LvnHashFreeFn       freeFn;
@@ -122,8 +136,10 @@ typedef struct LvnHashMap
 
 typedef struct LvnHashMapCreateInfo
 {
+    LvnHashMapFlags     flags;        /* config flags */
     uint64_t            stride;       /* stride of the elements */
     uint64_t            keyStride;    /* stride of the keys used to hash */
+    uint64_t            maxSize;      /* max number of elements that can be in the hash map */
     LvnHashFn           hashFn;       /* hash function to hash the keys */
     LvnHashCmpFn        cmpFn;        /* compare function used to compare if two keys are equal or not */
     LvnHashFreeFn       freeFn;       /* optional: function used to clean up data for elements that are removed */
@@ -140,7 +156,7 @@ bool     lvn_hashMapCreate(LvnHashMap* hm, const LvnHashMapCreateInfo* createInf
 void     lvn_hashMapDestroy(LvnHashMap* hm);                                           // destroys and frees the hashmap
 bool     lvn_hashMapResize(LvnHashMap* hm, uint64_t size);                             // resize the hashmap, returns true only if the hashmaps's capacity was changed, false otherwise
 int      lvn_hashMapInsert(LvnHashMap* hm, const void* key, const void* elem);         // insert into hashmap, key must be the same type that is given to hashFn and cmpFn and must have the same stride as keyStride. returns one of the hashmap result macros
-bool     lvn_hashMapGet(const LvnHashMap* hm, const void* key, void* ret);             // get the value in the hashmap from the key. returns true if a value exists for the given key, false otherwise. ret is a storage buffer where the value's data is copied to the buffer if it exists.
+bool     lvn_hashMapGet(LvnHashMap* hm, const void* key, void* ret);                   // get the value in the hashmap from the key. returns true if a value exists for the given key, false otherwise. ret is a storage buffer where the value's data is copied to the buffer if it exists.
 bool     lvn_hashMapRemove(LvnHashMap* hm, const void* key);                           // removes the value from the hashmap given the key, returns true if a value was removed, false otherwise.
 
 #ifdef __cplusplus
@@ -150,6 +166,7 @@ bool     lvn_hashMapRemove(LvnHashMap* hm, const void* key);                    
 #endif // LVN_CDS_INCLUDE_HASHMAP
 
 
+#define LVN_CDS_IMPL
 #ifdef LVN_CDS_IMPL
 
 #include <assert.h>
@@ -222,6 +239,12 @@ void lvn_arrayListAppend(LvnArrayList* al, void* elem)
     al->size++;
 }
 
+void lvn_arrayListClear(LvnArrayList* al)
+{
+    LVN_CDS_ASSERT(al, "al cannot be null");
+    al->size = 0;
+}
+
 void* lvn_arrayListAt(LvnArrayList* al, size_t index)
 {
     LVN_CDS_ASSERT(al, "al cannot be null");
@@ -234,6 +257,176 @@ void* lvn_arrayListAt(LvnArrayList* al, size_t index)
 
 // LvnHashMap ----------------------------------------------------------------------------------------------------------
 #ifdef LVN_CDS_INCLUDE_HASHMAP
+
+static uint64_t lvn_hashMapFindLRU(const LvnHashMap* hm);
+static bool     lvn_hashMapRemoveAt(LvnHashMap* hm, uint64_t index);
+static bool     lvn_hashMapEvictLRU(LvnHashMap* hm);
+static int      lvn_hashMapInsertInternal(LvnHashMap* hm, const void* key, const void* elem, uint64_t* outIndex);
+
+static uint64_t lvn_hashMapFindLRU(const LvnHashMap* hm)
+{
+    LVN_CDS_ASSERT(hm, "hm cannot be null");
+
+    uint64_t oldestIndex = UINT64_MAX;
+    uint64_t oldestAccess = UINT64_MAX;
+
+    for (uint64_t i = 0; i < hm->capacity; i++)
+    {
+        if (hm->pSlots[i].state != Lvn_HashMapState_Alive)
+            continue;
+
+        if (hm->pSlots[i].lastAccess < oldestAccess)
+        {
+            oldestAccess = hm->pSlots[i].lastAccess;
+            oldestIndex = i;
+        }
+    }
+
+    return oldestIndex;
+}
+
+static bool lvn_hashMapRemoveAt(LvnHashMap* hm, uint64_t index)
+{
+    LVN_CDS_ASSERT(hm, "hm cannot be null");
+    LVN_CDS_ASSERT(index < hm->capacity, "index out of hashmap bounds");
+
+    if (hm->pSlots[index].state != Lvn_HashMapState_Alive)
+        return false;
+
+    if (hm->freeFn)
+        hm->freeFn(&hm->pData[index * hm->stride], LVN_HASHMAP_RESULT_DESTROYED);
+
+    if (hm->keyFreeFn)
+        hm->keyFreeFn(&hm->pKeys[index * hm->keyStride]);
+
+    hm->pSlots[index].state = Lvn_HashMapState_Tombstone;
+    hm->pSlots[index].lastAccess = 0;
+
+    hm->size--;
+    hm->tombstoneCount++;
+
+    return true;
+}
+
+static bool lvn_hashMapEvictLRU(LvnHashMap* hm)
+{
+    uint64_t index = lvn_hashMapFindLRU(hm);
+
+    if (index == UINT64_MAX)
+        return false;
+
+    lvn_hashMapRemoveAt(hm, index);
+    return true;
+}
+
+static int lvn_hashMapInsertInternal(LvnHashMap* hm, const void* key, const void* elem, uint64_t* outIndex)
+{
+    LVN_CDS_ASSERT(hm && key && elem, "hm, key, and elem cannot be null");
+
+    if (outIndex)
+        *outIndex = UINT64_MAX;
+
+    // check whether the key already exists first
+    uint64_t hash = hm->hashFn(key) % hm->capacity;
+
+    for (uint64_t i = 0; i < hm->capacity; i++)
+    {
+        uint64_t index = (hash + i) % hm->capacity;
+
+        if (hm->pSlots[index].state == Lvn_HashMapState_Empty)
+            break;
+
+        if (hm->pSlots[index].state == Lvn_HashMapState_Alive && hm->cmpFn(&hm->pKeys[index * hm->keyStride], key))
+        {
+            if (hm->freeFn)
+                hm->freeFn(&hm->pData[index * hm->stride], LVN_HASHMAP_RESULT_UPDATED);
+            memcpy(&hm->pData[index * hm->stride], elem, hm->stride);
+            hm->pSlots[index].lastAccess = ++hm->accessCounter;
+            if (outIndex) { *outIndex = index; }
+            return LVN_HASHMAP_RESULT_UPDATED;
+        }
+    }
+
+    // key doesn't exist, evict if reached the maximum
+    if ((hm->flags & Lvn_HashMapFlag_EnableLRU) && hm->size >= hm->maxSize)
+    {
+        if (!lvn_hashMapEvictLRU(hm))
+            return LVN_HASHMAP_RESULT_FAILURE;
+    }
+
+    // resize hashmap if necessary
+    if ((hm->size + 1) / (double)hm->capacity > LVN_HASHMAP_LOAD_FACTOR)
+    {
+        if (!lvn_hashMapResize(hm, hm->capacity * LVN_RESIZE_MULTIPLIER))
+            return LVN_HASHMAP_RESULT_FAILURE;
+    }
+    else if ((hm->size + hm->tombstoneCount + 1) / (double)hm->capacity > LVN_HASHMAP_TOMBSTONE_LOAD_FACTOR)
+    {
+        if (!lvn_hashMapResize(hm, hm->capacity))
+            return LVN_HASHMAP_RESULT_FAILURE;
+    }
+
+    LVN_CDS_ASSERT((double)hm->size / hm->capacity <= LVN_HASHMAP_LOAD_FACTOR, "load factor too high in hashmap");
+
+    // hash entry
+    hash = hm->hashFn(key) % hm->capacity;
+
+    uint64_t tombstoneIndex = UINT64_MAX;
+    bool tombstoneFound = false;
+
+    for (uint64_t i = 0; i < hm->capacity; i++)
+    {
+        uint64_t index = (hash + i) % hm->capacity;
+
+        if (hm->pSlots[index].state == Lvn_HashMapState_Alive && hm->cmpFn(&hm->pKeys[index * hm->keyStride], key))
+        {
+            if (hm->freeFn)
+                hm->freeFn(&hm->pData[index * hm->stride], LVN_HASHMAP_RESULT_UPDATED);
+            memcpy(&hm->pData[index * hm->stride], elem, hm->stride);
+            hm->pSlots[index].lastAccess = ++hm->accessCounter;
+            if (outIndex) { *outIndex = index; }
+            return LVN_HASHMAP_RESULT_UPDATED;
+        }
+        else if (hm->pSlots[index].state == Lvn_HashMapState_Tombstone)
+        {
+            if (!tombstoneFound)
+            {
+                tombstoneFound = true;
+                tombstoneIndex = index;
+            }
+        }
+        else if (hm->pSlots[index].state == Lvn_HashMapState_Empty)
+        {
+            if (tombstoneFound)
+            {
+                index = tombstoneIndex;
+                hm->tombstoneCount--;
+            }
+
+            memcpy(&hm->pData[index * hm->stride], elem, hm->stride);
+            memcpy(&hm->pKeys[index * hm->keyStride], key, hm->keyStride);
+            hm->pSlots[index].state = Lvn_HashMapState_Alive;
+            hm->pSlots[index].lastAccess = ++hm->accessCounter;
+            hm->size++;
+            if (outIndex) { *outIndex = index; }
+            return LVN_HASHMAP_RESULT_SUCCESS;
+        }
+    }
+
+    if (tombstoneFound)
+    {
+        memcpy(&hm->pData[tombstoneIndex * hm->stride], elem, hm->stride);
+        memcpy(&hm->pKeys[tombstoneIndex * hm->keyStride], key, hm->keyStride);
+        hm->pSlots[tombstoneIndex].state = Lvn_HashMapState_Alive;
+        hm->pSlots[tombstoneIndex].lastAccess = ++hm->accessCounter;
+        hm->size++;
+        hm->tombstoneCount--;
+        if (outIndex) { *outIndex = tombstoneIndex; }
+        return LVN_HASHMAP_RESULT_SUCCESS;
+    }
+
+    return LVN_HASHMAP_RESULT_FAILURE;
+}
 
 uint64_t lvn_hash(uint64_t k)
 {
@@ -256,6 +449,12 @@ bool lvn_hashMapCreate(LvnHashMap* hm, const LvnHashMapCreateInfo* createInfo)
         !createInfo->stride || !createInfo->keyStride ||
         !createInfo->hashFn || !createInfo->cmpFn)
         return false;
+
+    if (createInfo->flags & Lvn_HashMapFlag_EnableLRU && !createInfo->maxSize)
+    {
+        LVN_CDS_ASSERT(false, "LRU policy enabled but hm->maxSize is zero; cannot enable LRU without having a set max size for hashmap");
+        return false;
+    }
 
     LvnHashMapSlot* pSlots = NULL;
     uint8_t* pData = NULL;
@@ -280,12 +479,15 @@ bool lvn_hashMapCreate(LvnHashMap* hm, const LvnHashMapCreateInfo* createInfo)
     hm->stride = createInfo->stride;
     hm->keyStride = createInfo->keyStride;
     hm->tombstoneCount = 0;
+    hm->maxSize = createInfo->maxSize;
+    hm->accessCounter = 0;
+    hm->flags = createInfo->flags;
     hm->hashFn = createInfo->hashFn;
     hm->cmpFn = createInfo->cmpFn;
     hm->freeFn = createInfo->freeFn;
     hm->keyFreeFn = createInfo->keyFreeFn;
 
-    LVN_CDS_ASSERT(hm->capacity > 0, "hash map capacity must be greater than zero");
+    LVN_CDS_ASSERT(hm->capacity > 0, "hashmap capacity must be greater than zero");
 
     return true;
 
@@ -299,6 +501,19 @@ fail_cleanup:
 void lvn_hashMapDestroy(LvnHashMap* hm)
 {
     LVN_CDS_ASSERT(hm, "hm cannot be null");
+
+    for (uint64_t i = 0; i < hm->capacity; i++)
+    {
+        if (hm->pSlots[i].state != Lvn_HashMapState_Alive)
+            continue;
+
+        if (hm->freeFn)
+            hm->freeFn(&hm->pData[i * hm->stride], LVN_HASHMAP_RESULT_DESTROYED);
+
+        if (hm->keyFreeFn)
+            hm->keyFreeFn(&hm->pKeys[i * hm->keyStride]);
+    }
+
     LVN_CDS_FREE(hm->pData);
     LVN_CDS_FREE(hm->pSlots);
     LVN_CDS_FREE(hm->pKeys);
@@ -319,6 +534,7 @@ bool lvn_hashMapResize(LvnHashMap* hm, uint64_t size)
     LVN_CDS_ASSERT(hm, "hm cannot be null");
     if (size < hm->capacity) { return false; }
 
+    const uint64_t oldAccessCounter = hm->accessCounter;
     const uint64_t oldCapacity = hm->capacity;
     LvnHashMapSlot* oldSlots = hm->pSlots;
     uint8_t* oldData = hm->pData;
@@ -347,10 +563,15 @@ bool lvn_hashMapResize(LvnHashMap* hm, uint64_t size)
     {
         if (oldSlots[i].state == Lvn_HashMapState_Alive)
         {
-            int result = lvn_hashMapInsert(hm, &oldKeys[i * hm->keyStride], &oldData[i * hm->stride]);
-            LVN_CDS_ASSERT(result == LVN_HASHMAP_RESULT_SUCCESS, "hash map insert failure on map resize");
+            uint64_t outIndex = UINT64_MAX;
+            int result = lvn_hashMapInsertInternal(hm, &oldKeys[i * hm->keyStride], &oldData[i * hm->stride], &outIndex);
+            LVN_CDS_ASSERT(result == LVN_HASHMAP_RESULT_SUCCESS, "hashmap insert failure on map resize");
+            LVN_CDS_ASSERT(outIndex != UINT64_MAX, "outIndex not found in hashmap");
+            hm->pSlots[outIndex].lastAccess = oldSlots[i].lastAccess;
         }
     }
+
+    hm->accessCounter = oldAccessCounter;
 
     LVN_CDS_FREE(oldData);
     LVN_CDS_FREE(oldSlots);
@@ -371,72 +592,10 @@ fail_cleanup:
 int lvn_hashMapInsert(LvnHashMap* hm, const void* key, const void* elem)
 {
     LVN_CDS_ASSERT(hm && key && elem, "hm, key, and elem cannot be null");
-
-    if ((hm->size + 1) / (double)hm->capacity > LVN_HASHMAP_LOAD_FACTOR)
-    {
-        if (!lvn_hashMapResize(hm, hm->capacity * LVN_RESIZE_MULTIPLIER))
-            return LVN_HASHMAP_RESULT_FAILURE;
-    }
-    else if ((hm->size + hm->tombstoneCount + 1) / (double)hm->capacity > LVN_HASHMAP_TOMBSTONE_LOAD_FACTOR)
-    {
-        if (!lvn_hashMapResize(hm, hm->capacity))
-            return LVN_HASHMAP_RESULT_FAILURE;
-    }
-
-    LVN_CDS_ASSERT((double)hm->size / hm->capacity <= LVN_HASHMAP_LOAD_FACTOR, "load factor too high in hash map");
-
-    uint64_t hash = hm->hashFn(key) % hm->capacity;
-
-    uint64_t tombstoneIndex = UINT64_MAX;
-    bool tombstoneFound = false;
-
-    for (uint64_t i = 0; i < hm->capacity; i++)
-    {
-        uint64_t index = (hash + i) % hm->capacity;
-
-        if (hm->pSlots[index].state == Lvn_HashMapState_Alive && hm->cmpFn(&hm->pKeys[index * hm->keyStride], key))
-        {
-            memcpy(&hm->pData[index * hm->stride], elem, hm->stride);
-            return LVN_HASHMAP_RESULT_UPDATED;
-        }
-        else if (hm->pSlots[index].state == Lvn_HashMapState_Tombstone)
-        {
-            if (!tombstoneFound)
-            {
-                tombstoneFound = true;
-                tombstoneIndex = index;
-            }
-        }
-        else if (hm->pSlots[index].state == Lvn_HashMapState_Empty)
-        {
-            if (tombstoneFound)
-            {
-                index = tombstoneIndex;
-                hm->tombstoneCount--;
-            }
-
-            memcpy(&hm->pData[index * hm->stride], elem, hm->stride);
-            memcpy(&hm->pKeys[index * hm->keyStride], key, hm->keyStride);
-            hm->pSlots[index].state = Lvn_HashMapState_Alive;
-            hm->size++;
-            return LVN_HASHMAP_RESULT_SUCCESS;
-        }
-    }
-
-    if (tombstoneFound)
-    {
-        memcpy(&hm->pData[tombstoneIndex * hm->stride], elem, hm->stride);
-        memcpy(&hm->pKeys[tombstoneIndex * hm->keyStride], key, hm->keyStride);
-        hm->pSlots[tombstoneIndex].state = Lvn_HashMapState_Alive;
-        hm->size++;
-        hm->tombstoneCount--;
-        return LVN_HASHMAP_RESULT_SUCCESS;
-    }
-
-    return LVN_HASHMAP_RESULT_FAILURE;
+    return lvn_hashMapInsertInternal(hm, key, elem, NULL);
 }
 
-bool lvn_hashMapGet(const LvnHashMap* hm, const void* key, void* ret)
+bool lvn_hashMapGet(LvnHashMap* hm, const void* key, void* ret)
 {
     LVN_CDS_ASSERT(hm && key, "hm and key cannot be null");
 
@@ -452,6 +611,7 @@ bool lvn_hashMapGet(const LvnHashMap* hm, const void* key, void* ret)
             continue;
         else if (hm->pSlots[index].state == Lvn_HashMapState_Alive && hm->cmpFn(&hm->pKeys[index * hm->keyStride], key))
         {
+            hm->pSlots[index].lastAccess = ++hm->accessCounter;
             if (ret)
                 memcpy(ret, &hm->pData[index * hm->stride], hm->stride);
             return true;
@@ -476,16 +636,7 @@ bool lvn_hashMapRemove(LvnHashMap* hm, const void* key)
         else if (hm->pSlots[index].state == Lvn_HashMapState_Tombstone)
             continue;
         else if (hm->pSlots[index].state == Lvn_HashMapState_Alive && hm->cmpFn(&hm->pKeys[index * hm->keyStride], key))
-        {
-            hm->pSlots[index].state = Lvn_HashMapState_Tombstone;
-            hm->size--;
-            hm->tombstoneCount++;
-            if (hm->freeFn)
-                hm->freeFn(&hm->pData[index * hm->stride]);
-            if (hm->keyFreeFn)
-                hm->freeFn(&hm->pKeys[index * hm->keyStride]);
-            return true;
-        }
+            return lvn_hashMapRemoveAt(hm, index);
     }
 
     return false;
