@@ -85,11 +85,16 @@ void*    lvn_arrayListAt(LvnArrayList* al, size_t index);                      /
  *       - hashed do not need to be unique, two different keys can return the same hash
  *
  * NOTE: LvnHashCmpFn must return true if the two given keys are equal, false otherwise
+ *
+ * NOTE: LvnHashFreeFn and LvnHashKeyFreeFn are optional pointer functions that are called when an element and its key are removed from the hashmap
+ *       - if an element is being removed, LvnHashFreeFn will be called with result value LVN_HASHMAP_RESULT_DESTROYED, LvnHashKeyFreeFn will be called to free any data allocated for the key
+ *       - if an element already exists and is being updated, LvnHashFreeFn will be called with the result value LVN_HASHMAP_RESULT_UPDATED
  */
 
 typedef uint64_t (*LvnHashFn)(const void* key);
 typedef bool (*LvnHashCmpFn)(const void* k1, const void* k2);
-typedef void (*LvnHashFreeFn)(const void* elem, int retVal);
+
+typedef void (*LvnHashFreeFn)(const void* elem, int result);
 typedef void (*LvnHashKeyFreeFn)(const void* key);
 
 typedef enum LvnHashMapState
