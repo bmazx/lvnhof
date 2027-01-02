@@ -25,6 +25,10 @@
 #define LVN_CDS_INCLUDE_HASHMAP
 #endif // !LVN_CDS_WHITELIST_INCLUDES
 
+// constants
+#define LVN_FNV_OFFSET_BASIS (0xcbf29ce484222325ULL)
+#define LVN_FNV_PRIME        (0x100000001b3ULL)
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
