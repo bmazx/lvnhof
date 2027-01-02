@@ -29,6 +29,12 @@
 #define LVN_FNV_OFFSET_BASIS (0xcbf29ce484222325ULL)
 #define LVN_FNV_PRIME        (0x100000001b3ULL)
 
+#define LVN_FNV1A_HASH(hash, x) \
+    do {                        \
+        (hash) ^= (uint64_t)(x);\
+        (hash) *= LVN_FNV_PRIME;\
+    } while (0)
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -98,8 +104,8 @@ void*    lvn_arrayListAt(LvnArrayList* al, size_t index);                      /
 typedef uint64_t (*LvnHashFn)(const void* key);
 typedef bool (*LvnHashCmpFn)(const void* k1, const void* k2);
 
-typedef void (*LvnHashFreeFn)(const void* elem, int result);
-typedef void (*LvnHashKeyFreeFn)(const void* key);
+typedef void (*LvnHashFreeFn)(void* elem, int result);
+typedef void (*LvnHashKeyFreeFn)(void* key);
 
 typedef enum LvnHashMapState
 {
@@ -207,7 +213,7 @@ bool lvn_arrayListCreate(LvnArrayList* al, size_t size, size_t stride)
 
 void lvn_arrayListDestroy(LvnArrayList* al)
 {
-    LVN_CDS_ASSERT(al, "al cannot be null");
+    if (!al) { return; }
     LVN_CDS_FREE(al->pData);
     al->pData = NULL;
     al->capacity = 0;
@@ -509,7 +515,7 @@ fail_cleanup:
 
 void lvn_hashMapDestroy(LvnHashMap* hm)
 {
-    LVN_CDS_ASSERT(hm, "hm cannot be null");
+    if (!hm) { return; }
 
     for (uint64_t i = 0; i < hm->capacity; i++)
     {
